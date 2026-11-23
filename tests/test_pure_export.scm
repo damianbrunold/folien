@@ -7,7 +7,7 @@
         (scheme file)
         (scheme process-context)
         (scm crypto)
-        (only (scm fonts) font-search-path font-search-path!)
+        (only (scm fonts) find-font font-search-path font-search-path!)
         (scm fonts dejavu)
         (scm fs)
         (scm image)
@@ -225,6 +225,9 @@
     (test-assert "A4" (has? s "/MediaBox [0 0 595.28 841.89]"))
     (test-assert (has? s "/Count 2")))
   (test-assert (has? (text-of (pdf '((per-page . 2)))) "/Count 1"))
+  (let ((s (text-of (pdf '((per-page . 4))))))
+    (test-assert "4 per page: landscape"
+                 (has? s "/MediaBox [0 0 841.89 595.28]")))
   (test-assert (has? (text-of (pdf '((per-page . 4) (notes . #t))))
                      "/Count 1"))
   (test-assert (has? (text-of (pdf '((per-page . 2)
@@ -388,6 +391,47 @@
     (for-each (lambda (f) (delete-file (string-append dir "/" f)))
               (directory-files dir))
     (delete-directory dir)))
+
+;; Characters the built-in Inter lacks come from the installed one; an
+;; emoji star is drawn as a star (the browser takes it from an emoji font).
+(test-group "characters beyond the built-in fonts"
+  (let* ((star-doc `(("format" . 1)
+                     ("slides"
+                      .
+                      #((("id" . "s")
+                         ("layout" . "title-content")
+                         ("elements"
+                          .
+                          #((("id" . "t")
+                             ("type" . "text")
+                             ("placeholder" . "title")
+                             ("text"
+                              .
+                              ,(text (para
+                                      '((("text" .
+                                          "Release \x2B50;\xFE0F; ok"))
+                                        (("text" . "\x2B50;") ("b" . #t)))))))
+                            (("id" . "b")
+                             ("type" . "text")
+                             ("placeholder" . "body")
+                             ("text"
+                              .
+                              ,(text (para '((("text" . "\x2B50; = Release")))
+                                           '("list" . "bullet"))))))))))))
+         (saved (font-search-path)))
+    (test-equal "the star deck is valid" #f (validate-doc star-doc "zh"))
+    (when (find-font "Inter" 400)
+      (let ((s (text-of (deck->pdf star-doc "zh" "x" data-dir '()))))
+        (test-assert "the installed Inter for the star"
+                     (has? s "+Inter-Full"))
+        (test-assert "and its black" (has? s "+Inter-Black-Full"))))
+    (test-assert "not needed: not embedded"
+                 (not (has? (text-of (pdf)) "-Full")))
+    (font-search-path! '())
+    (let ((s (text-of (deck->pdf star-doc "zh" "x" data-dir '()))))
+      (test-assert "without installed fonts" (has? s "/Count 1"))
+      (test-assert (not (has? s "-Full"))))
+    (font-search-path! saved)))
 
 (test-group "footer fields"
   (let* ((footed `(("footer"

@@ -22,6 +22,7 @@
 (define-library (app export-pdf)
   (import (scheme base)
           (scheme char)
+          (scheme cxr)
           (scheme file)
           (scheme lazy)
           (only (srfi 19) current-date date->string)
@@ -48,15 +49,17 @@
 
     ;; --- fonts --------------------------------------------------------
     ;; The families the designs name: per family its regular and heavy
-    ;; font, as (font PostScript-name style).
+    ;; font, as (font PostScript-name style weight). The fonts are the
+    ;; built-in subsets; the weight finds the full font among the
+    ;; installed ones ((scm fonts)) for the characters a subset lacks.
 
     (define families
       `(("Inter"
-         (,inter-regular "Inter" "Regular")
-         (,inter-black "Inter-Black" "Black"))
+         (,inter-regular "Inter" "Regular" 400)
+         (,inter-black "Inter-Black" "Black" 900))
         ("Roboto Slab"
-         (,roboto-slab-regular "RobotoSlab-Regular" "Regular")
-         (,roboto-slab-bold "RobotoSlab-Bold" "Bold"))))
+         (,roboto-slab-regular "RobotoSlab-Regular" "Regular" 400)
+         (,roboto-slab-bold "RobotoSlab-Bold" "Bold" 700))))
 
     (define (family-of design)
       (let* ((body (jr (design-ref design "fonts") "body"))
@@ -77,15 +80,19 @@
       (let ((k (/ 1000.0 (font-units-per-em tt))))
         (lambda (a b) (* k (font-kerning tt a b)))))
 
-    ;; A font as text is drawn with it: the embedded PDF font, its kerning
-    ;; and its extent above and below the baseline, per size unit.
+    ;; A font as text is drawn with it: the embedded PDF font, its kerning,
+    ;; its extent above and below the baseline, per size unit, whether it
+    ;; has a glyph for a character, and a promise of the face for the
+    ;; characters it lacks (#f when there is none).
     (define-record-type face
-      (make-face font kern ascent descent)
+      (make-face font kern ascent descent has? fallback)
       face?
       (font face-font)
       (kern face-kern)
       (ascent face-ascent)
-      (descent face-descent))
+      (descent face-descent)
+      (has? face-has?)
+      (fallback face-fallback))
 
     (define (embed-face pdf family spec)
       (let ((tt (car spec)))
@@ -94,7 +101,18 @@
                                             (cadr spec))
                    (kerning-of tt)
                    (/ (font-ascent tt) (font-units-per-em tt))
-                   (/ (- (font-descent tt)) (font-units-per-em tt)))))
+                   (/ (- (font-descent tt)) (font-units-per-em tt))
+                   (lambda (c) (and (font-glyph tt c) #t))
+                   (delay (full-face pdf (car family) spec)))))
+
+    ;; The installed full font of a built-in subset, embedded when the
+    ;; first character the subset lacks needs it; #f when not installed.
+    (define (full-face pdf family spec)
+      (let ((font (find-font family (cadddr spec))))
+        (and font
+             (embed-file-face pdf font
+                              (find-font-file family (cadddr spec))
+                              (string-append (cadr spec) "-Full")))))
 
     ;; A font file found by (scm fonts), embedded as it is (the PDF writer
     ;; subsets it).
@@ -102,7 +120,9 @@
       (make-face (pdf-embed-truetype-font pdf bytes name)
                  (kerning-of font)
                  (/ (font-ascent font) (font-units-per-em font))
-                 (/ (- (font-descent font)) (font-units-per-em font))))
+                 (/ (- (font-descent font)) (font-units-per-em font))
+                 (lambda (c) (and (font-glyph font c) #t))
+                 #f))
 
     ;; The code font's faces (regular . bold), or #f when the font is not
     ;; installed: embedded when the first code run needs them.
@@ -208,14 +228,65 @@
     ;; A text run for the layout: its data is an alist the drawing reads.
     (define
         (make-run ctx text black? size color italic? underline? link . code)
-      (let* ((code-faces (and (pair? code) (car code) (force (ctx-code ctx))))
-             (face (cond (code-faces (if black?
-                                         (cdr code-faces)
-                                         (car code-faces)))
-                         (black? (ctx-black ctx))
-                         (else (ctx-regular ctx))))
-             (font (face-font face))
-             (kern (face-kern face)))
+      (face-run (run-face ctx black? (and (pair? code) (car code)))
+                text
+                size
+                color
+                italic?
+                underline?
+                link))
+
+    (define (run-face ctx black? code?)
+      (let ((code-faces (and code? (force (ctx-code ctx)))))
+        (cond (code-faces (if black? (cdr code-faces) (car code-faces)))
+              (black? (ctx-black ctx))
+              (else (ctx-regular ctx)))))
+
+    ;; As make-run, but as a list of runs: the characters the face lacks
+    ;; split off into runs in its fallback face, when that has them.
+    (define
+        (make-runs ctx text black? size color italic? underline? link code?)
+      (let* ((face (run-face ctx black? code?))
+             (has? (face-has? face))
+             (cs (string->list text))
+             (own? (lambda (c) (or (char-whitespace? c) (has? c))))
+             (fallback (and (not (every? own? cs))
+                            (face-fallback face)
+                            (force (face-fallback face))))
+             (face-of (lambda (c)
+                        (if (or (not fallback)
+                                (own? c)
+                                (not ((face-has? fallback) c)))
+                            face
+                            fallback))))
+        (if (not fallback)
+            (list (face-run face text size color italic? underline? link))
+            (let loop ((cs cs) (acc '()) (out '()))
+              (define (flush out)
+                (if (null? acc)
+                    out
+                    (cons (face-run (face-of (car acc))
+                                    (list->string (reverse acc))
+                                    size
+                                    color
+                                    italic?
+                                    underline?
+                                    link)
+                          out)))
+              (cond ((null? cs) (reverse (flush out)))
+                    ((or (null? acc)
+                         (eq? (face-of (car cs)) (face-of (car acc))))
+                     (loop (cdr cs) (cons (car cs) acc) out))
+                    (else (loop (cdr cs) (list (car cs)) (flush out))))))))
+
+    (define (every? p xs)
+      (or (null? xs) (and (p (car xs)) (every? p (cdr xs)))))
+
+    (define (append-map f xs) (apply append (map f xs)))
+
+    (define (face-run face text size color italic? underline? link)
+      (let ((font (face-font face))
+            (kern (face-kern face)))
         (make-text-run text
                        (lambda (s) (pdf-text-width font size s kern))
                        size
@@ -253,7 +324,8 @@
           (if (null? ps)
               (values (reverse out) y)
               (let* ((p (car ps))
-                     (runs (filter-runs (vector->list (jr p "runs" #()))))
+                     (runs (substitute-emoji
+                            (filter-runs (vector->list (jr p "runs" #())))))
                      (first-size (or (and (pair? runs) (jr (car runs) "size"))
                                      base-size))
                      (list-kind (jr p "list" "none"))
@@ -264,21 +336,22 @@
                      (counters (next-counters counters list-kind level))
                      (strut (make-run ctx "" base-black? base-size base-color
                                       #f #f #f base-code?))
-                     (trs (map (lambda (r)
-                                 (make-run
-                                  ctx
-                                  (jr r "text")
-                                  (or base-black? (eq? (jr r "b") #t))
-                                  (or (jr r "size") base-size)
-                                  (if (jr r "color")
-                                      (rgb ctx (jr r "color"))
-                                      base-color)
-                                  (eq? (jr r "i") #t)
-                                  (or (eq? (jr r "u") #t)
-                                      (and (jr r "link") #t))
-                                  (jr r "link")
-                                  (or base-code? (eq? (jr r "code") #t))))
-                               runs))
+                     (trs (append-map (lambda (r)
+                                        (make-runs
+                                         ctx
+                                         (jr r "text")
+                                         (or base-black? (eq? (jr r "b") #t))
+                                         (or (jr r "size") base-size)
+                                         (if (jr r "color")
+                                             (rgb ctx (jr r "color"))
+                                             base-color)
+                                         (eq? (jr r "i") #t)
+                                         (or (eq? (jr r "u") #t)
+                                             (and (jr r "link") #t))
+                                         (jr r "link")
+                                         (or base-code?
+                                             (eq? (jr r "code") #t))))
+                                      runs))
                      (align (string->symbol
                              (or (jr p "align") (jr base "align") "left")))
                      (lines (layout-paragraph
@@ -322,6 +395,45 @@
       (let loop ((rs runs))
         (cond ((null? rs) '())
               ((equal? (jr (car rs) "text" "") "") (loop (cdr rs)))
+              (else (cons (car rs) (loop (cdr rs)))))))
+
+    ;; Emoji the text fonts lack, which the browser takes from a colour
+    ;; emoji font: drawn as a glyph the fonts have, in the emoji's colour.
+    ;; Variation selector 16 (emoji presentation) is dropped.
+    (define emoji-substitutes '((#\x2B50 "\x2605;" . "#F8B500"))) ; star -> black star, amber
+
+    ;; The runs with each substituted emoji split off into a run of its
+    ;; own (same attributes, the substitute's text and colour).
+    (define (substitute-emoji runs)
+      (define (split r)
+        (let loop ((cs (string->list (jr r "text" "")))
+                   (plain '())
+                   (acc '()))
+          (define (flush acc)
+            (if (null? plain)
+                acc
+                (cons (cons (cons "text" (list->string (reverse plain))) r)
+                      acc)))
+          (cond ((null? cs) (reverse (flush acc)))
+                ((char=? (car cs) #\xFE0F) (loop (cdr cs) plain acc))
+                ((assv (car cs) emoji-substitutes)
+                 =>
+                 (lambda (e)
+                   (loop (cdr cs)
+                         '()
+                         (cons (cons (cons "text" (cadr e))
+                                     (cons (cons "color" (cddr e)) r))
+                               (flush acc)))))
+                (else (loop (cdr cs) (cons (car cs) plain) acc)))))
+      (let loop ((rs runs))
+        (cond ((null? rs) '())
+              ((let ((t (jr (car rs) "text" "")))
+                 (let scan ((i 0))
+                   (and (< i (string-length t))
+                        (or (char=? (string-ref t i) #\xFE0F)
+                            (assv (string-ref t i) emoji-substitutes)
+                            (scan (+ i 1))))))
+               (append (split (car rs)) (loop (cdr rs))))
               (else (cons (car rs) (loop (cdr rs)))))))
 
     ;; Numbering per list level, as render.js counts: (level . n) alist,
@@ -1076,9 +1188,13 @@ Description: The deck document as a PDF (bytevector). options is an
 
     ;; 2 or 4 slides per A4 page: stacked (2) or a 2 x 2 grid (4) without
     ;; notes; with notes, a row per slide, the notes beside it.
+    ;; The 2 x 2 grid goes on a landscape page, the rest on portrait.
     (define (handout-pages ctx pdf fs title per-page notes?)
-      (let* ((inner-w (- A4-W (* 2 MARGIN)))
-             (inner-h (- A4-H (* 2 MARGIN) 20))
+      (let* ((landscape? (and (= per-page 4) (not notes?)))
+             (pw (if landscape? A4-H A4-W))
+             (ph (if landscape? A4-W A4-H))
+             (inner-w (- pw (* 2 MARGIN)))
+             (inner-h (- ph (* 2 MARGIN) 20))
              (gap 18)
              (rows (if (and (= per-page 4) (not notes?)) 2 per-page))
              (cols (if (and (= per-page 4) (not notes?)) 2 1))
@@ -1092,14 +1208,14 @@ Description: The deck document as a PDF (bytevector). options is an
              ;; on the page; with notes each row takes its share.
              (pitch (if notes? (+ cell-h gap) (+ slide-h (* 2 gap))))
              (top0 (if notes?
-                       (- A4-H MARGIN)
-                       (+ (/ A4-H 2)
+                       (- ph MARGIN)
+                       (+ (/ ph 2)
                           (/ (+ (* rows slide-h) (* (- rows 1) 2 gap)) 2))))
              (pages (quotient (+ (length fs) (- per-page 1)) per-page)))
         (let loop ((fs fs) (k 0) (page #f) (pn 0))
           (unless (null? fs)
             (let* ((new? (= 0 (remainder k per-page)))
-                   (page (if new? (pdf-add-page! pdf A4-W A4-H) page))
+                   (page (if new? (pdf-add-page! pdf pw ph) page))
                    (pn (if new? (+ pn 1) pn))
                    (i (remainder k per-page))
                    (row (quotient i cols))
@@ -1111,7 +1227,7 @@ Description: The deck document as a PDF (bytevector). options is an
               (when new?
                 (small-text ctx page MARGIN 22 title)
                 (small-text ctx page
-                            (- A4-W MARGIN)
+                            (- pw MARGIN)
                             22
                             (string-append "Seite "
                                            (number->string pn)
